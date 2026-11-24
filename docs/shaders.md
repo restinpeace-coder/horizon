@@ -56,7 +56,18 @@ my_pack 0.1.0 (shader API 0.2): FAILED
 Put the pack folder (or its `.hshader`) in `shaderpacks/` beside `options.txt` (Open Pack Folder opens it) and pick
 it on Options > Video Settings > Shaders > Shader Packs..., which lists Horizon's packs, marked (Horizon), beside packs in the
 `shaders/` format; one runs at a time, and clicking it again turns it off. `HORIZON_SHADER_PACK=<its folder or file
-name>` runs a pack whatever the page says, for development. `HORIZON_TERRAIN_LOOKS=1` makes terrain keep each quad's
+name>` runs a pack whatever the page says, for development. `HORIZON_SHADER_PACK_UNCHECKED=bounds,loops,div` (or
+`all`) compiles a `shaders/` pack's programs without those of wgpu's runtime checks (its clamp on every index, its
+bound on every loop, its guard on integer division), to measure what they cost: it is off by default, as a pack's
+out-of-bounds index or endless loop then becomes undefined behaviour. Vulkan and Metal drop all three, DX12 keeps its
+guard on integer division and OpenGL keeps every check; the log names the ones dropped when the first program
+compiles. `HORIZON_SHADER_PACK_NO_FLIP_COPY=1` skips
+the copy that brings a buffer the pack doesn't clear to its other side as a frame starts, where the frame's first
+pass to show that side overwrites it whole; that holds only if the pass's vertex stage covers the buffer, as a
+composite's full-screen quad does, which nothing checks, so it is off by default: with a pass that draws less, the
+pixels it leaves would show an older frame. `HORIZON_SHADER_PACK_NO_ALT_CLEAR=1` does the same for the clear of a
+cleared buffer's other side, on the same condition (or where no pass shows that side), and is off by default for the
+same reason: such a pass would leave pixels of an older frame where the clear colour belongs. `HORIZON_TERRAIN_LOOKS=1` makes terrain keep each quad's
 own tint, directional shade, ambient occlusion and face beside its vertices while one of Horizon's packs
 runs, as a pack whose material or vertex stage reads `tint`, `shade`, `ao` or `face` does, for the engine's
 own tests: they take a third again the terrain's memory, and the world loads again when such a pack starts or stops. The game checks the pack first, and refuses one that

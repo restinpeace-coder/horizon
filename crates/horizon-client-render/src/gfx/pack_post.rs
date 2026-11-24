@@ -36,6 +36,8 @@ mod indirect;
 mod packed;
 mod sky;
 
+mod carry;
+mod deep_reads;
 mod flip_carry;
 mod targets;
 
@@ -113,6 +115,12 @@ mod translucent_color_tests;
 
 #[cfg(test)]
 mod noise_resolution_tests;
+
+#[cfg(test)]
+mod deep_reads_tests;
+
+#[cfg(test)]
+mod carry_tests;
 
 /// The texture behind a pack sampler name.
 #[derive(Clone, Copy, PartialEq)]
@@ -489,6 +497,43 @@ enum Pipeline {
     },
 }
 
+impl Pipeline {
+    /// Whether `dispatch` may leave this compute pipeline unrun over a target of `size`, on a
+    /// device that dispatches at most `most` work groups a dimension: with more, or with
+    /// indirect arguments, whose range it checks only then. A render pipeline always runs.
+    fn may_skip(&self, size: [u32; 2], most: u32) -> bool {
+        match self {
+            Self::Render(_) => false,
+            Self::Compute {
+                indirect: Some(_), ..
+            } => true,
+            Self::Compute {
+                groups,
+                render,
+                local,
+                indirect: None,
+                ..
+            } => work_groups(*groups, *render, *local, size)
+                .iter()
+                .any(|&n| n > most),
+        }
+    }
+}
+
+/// The work groups a compute pass dispatches over a target of `size`: `workGroups` (`groups`),
+/// else `workGroupsRender` (`render`) of `size` over the local size.
+fn work_groups(
+    groups: Option<[u32; 3]>,
+    render: [f32; 2],
+    local: [u32; 3],
+    size: [u32; 2],
+) -> [u32; 3] {
+    groups.unwrap_or_else(|| {
+        let n = |k: usize| (size[k] as f32 * render[k] / local[k] as f32).ceil() as u32;
+        [n(0), n(1), 1]
+    })
+}
+
 #[derive(Clone)]
 struct Pass {
     name: String,
@@ -515,6 +560,9 @@ struct Pass {
     writes: Vec<(u32, usize)>,
     /// Buffers flipped after the pass.
     flip: u16,
+    /// Buffers it overwrites whole, if its vertex stage covers its target (`carry`): no blend
+    /// onto them, no `discard`, no `scale.<program>`.
+    whole: u16,
     /// `hz_depth_linear`: which of the depth samplers a plain sampler reads filter.
     depth_linear: [f32; 4],
     /// Buffers sampled, for the bind group cache key.
@@ -525,6 +573,9 @@ struct Pass {
     written: u16,
     /// Buffers whose mip chain is regenerated right before it (6.1.7).
     mipmaps: u16,
+    /// Buffers its shaders may read past the first mip level, or count the levels of
+    /// (`deep_reads`): a chain no pass reads that way is not made.
+    deep: u16,
     /// Reads the per-draw block (`DrawUniforms`).
     draw: bool,
     /// What `texture` reads instead of the block atlas.
@@ -808,6 +859,9 @@ pub struct PackPost {
     copied: u16,
     /// Bit n set: B is buffer n's "main".
     main: u16,
+    /// `main` as the frame's passes started: with `main` at its end, the buffers flipped an odd
+    /// number of times (`HORIZON_SHADER_PACK_NO_FLIP_COPY`).
+    main_at_start: u16,
     targets: Option<Targets>,
     noise: wgpu::TextureView,
     dummy: wgpu::TextureView,
@@ -1116,6 +1170,19 @@ fn checked<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Result<T, St
         }
         None => value.map_err(|panic| format!("the shader compiler failed: {panic}")),
     }
+}
+
+/// The shader module of a pack's program, named `label`: without the runtime checks
+/// `HORIZON_SHADER_PACK_UNCHECKED` takes off (`horizon-hdr`, as this crate forbids unsafe code),
+/// else as any other module.
+fn pack_module(device: &wgpu::Device, label: &str, module: naga::Module) -> wgpu::ShaderModule {
+    horizon_hdr::pack_program_module(
+        device,
+        wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
+        },
+    )
 }
 
 /// A full-screen helper pipeline of ours (`pack_post.wgsl`).
@@ -2011,6 +2078,8 @@ fn build_pass(
     // Each output's own `blend.<program>.<buffer>`, and whether its buffer blends at all: what
     // the sky's part pipelines keep (`PostProgram::vanilla_sky_blends`).
     let mut own_blends: Vec<(Option<wgpu::BlendState>, bool)> = Vec::new();
+    // Buffers blended onto.
+    let mut blended = 0u16;
     for &location in &interface.outputs {
         let l = location as usize;
         if targets.len() <= l {
@@ -2058,6 +2127,9 @@ fn build_pass(
             {
                 packed_outputs.push((location, bits));
             }
+            if state.as_ref().is_some_and(|t| t.blend.is_some()) {
+                blended |= 1 << buffer;
+            }
             targets[l] = state;
             writes.push((location, buffer as usize));
         }
@@ -2093,6 +2165,20 @@ fn build_pass(
         .iter()
         .filter(|f| !f.1)
         .fold(0u16, |m, f| m | 1 << f.0);
+    let deep = deep_reads::deep_buffers(&samplers, [&program.vertex, &program.fragment]);
+    // Every channel is written, or a three-channel buffer's colour: its alpha is 1 on both
+    // sides, as it starts and as clears and copies leave it.
+    let viewport = (!final_pass && p.scale != [1.0, 0.0, 0.0]).then_some(p.scale);
+    let whole = if final_pass
+        || sink
+        || geometry.is_some()
+        || viewport.is_some()
+        || carry::discards(&program.fragment)
+    {
+        0
+    } else {
+        written & !blended
+    };
     // Gbuffers programs write in place (6.1.6). A forced flip of a buffer the program writes
     // cancels the write's own flip, as in Iris 1.11.7 (probed with packs of our own).
     let flip = if final_pass || geometry.is_some() {
@@ -2120,10 +2206,7 @@ fn build_pass(
         let module = |mut m: naga::Module| {
             share_samplers(&mut m, &slots);
             storage_formats_of(&mut m, &entries);
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(&p.name),
-                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(m)),
-            })
+            pack_module(device, &p.name, m)
         };
         let mut fragment = program.fragment;
         packed::quantise_outputs(&mut fragment, &packed_outputs);
@@ -2272,10 +2355,12 @@ fn build_pass(
         samplers,
         writes,
         flip,
+        whole,
         depth_linear: depth_linear(interface, pack.shadow_linear),
         shadow_reads: shadow_reads | shadow_images(&images),
         written,
         mipmaps: p.mipmaps,
+        deep,
         draw,
         atlas: geometry.and_then(|g| g.atlas.clone()),
         material_maps: geometry.is_some_and(|g| g.material_maps),
@@ -2296,7 +2381,7 @@ fn build_pass(
         compute: Vec::new(),
         sink,
         geometry: p.geometry_triangles,
-        viewport: (!final_pass && p.scale != [1.0, 0.0, 0.0]).then_some(p.scale),
+        viewport,
         image_copies,
         snapshots: 0,
     })
@@ -2359,6 +2444,7 @@ fn build_compute(
         pack,
     )?;
     let local = c.module.entry_points[0].workgroup_size;
+    let deep = deep_reads::deep_buffers(&samplers, [&c.module]);
     let created = checked(device, || {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(&name),
@@ -2378,10 +2464,7 @@ fn build_compute(
         let mut module = c.module;
         share_samplers(&mut module, &slots);
         storage_formats_of(&mut module, &entries);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(&name),
-            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
-        });
+        let module = pack_module(device, &name, module);
         let job = ComputeJob {
             label: name.clone(),
             layout: pipeline_layout,
@@ -2430,12 +2513,14 @@ fn build_compute(
         samplers,
         writes: Vec::new(),
         flip: 0,
+        whole: 0,
         depth_linear: depth_linear(interface, pack.shadow_linear),
         copies: written & reads | before_colors,
         reads: reads | written,
         shadow_reads: shadow_reads | shadow_images(&images),
         written,
         mipmaps: 0,
+        deep,
         draw: false,
         atlas: None,
         material_maps: false,
@@ -3540,6 +3625,7 @@ impl PackPost {
             other_clears,
             blit_group: None,
             main: 0,
+            main_at_start: 0,
             targets: None,
             noise: pack_textures::noise(&textures)
                 .cloned()
@@ -3678,6 +3764,7 @@ impl PackPost {
         self.export_depth_since = None;
         self.targets = None;
         self.main = 0;
+        self.main_at_start = 0;
         self.mips_valid = 0;
         self.rgb_unset = true;
         self.final_target = None;
@@ -4013,13 +4100,11 @@ impl PackPost {
             return;
         };
         let pipeline = pipeline.get().expect("compiled with its pack");
-        let groups = groups.unwrap_or_else(|| {
-            let n = |k: usize| (size[k] as f32 * render[k] / local[k] as f32).ceil() as u32;
-            [n(0), n(1), 1]
-        });
+        let groups = work_groups(*groups, *render, *local, size);
         let (pipeline, groups) = (pipeline.clone(), groups);
         // wgpu panics on a dispatch over its limit. The translator reshapes a large
-        // `workGroups`; a `workGroupsRender` that large is not run.
+        // `workGroups`; a `workGroupsRender` that large is not run. `Pipeline::may_skip` says
+        // when this may return before the dispatch, for the mip chains planned ahead of it.
         let most = device.limits().max_compute_workgroups_per_dimension;
         if indirect.is_none() && groups.iter().any(|&n| n > most) {
             log::warn!(
@@ -4899,9 +4984,14 @@ impl PackPost {
         };
         let Some(mips) = &targets.mips[b] else { return };
         let side = &mips[usize::from(self.main & 1 << b != 0)];
-        // Timed as one pass per buffer (its first level), so the pass timer shows the chains.
+        // Timed as one pass per buffer, so the pass timer shows the chains: the whole chain where
+        // the device stamps between passes, else its first level.
         let label = format!("mipmaps colortex{b}");
-        let mut first = true;
+        let chain = self
+            .timing
+            .as_mut()
+            .and_then(|t| t.encoder_begin(encoder, &label));
+        let mut first = chain.is_none();
         for (attachment, group) in &side.levels {
             let timestamp_writes = if std::mem::take(&mut first) {
                 self.timing.as_mut().and_then(|t| t.writes(&label))
@@ -4924,6 +5014,9 @@ impl PackPost {
             rp.set_bind_group(0, group, &[]);
             rp.draw(0..3, 0..1);
         }
+        if let Some(t) = &mut self.timing {
+            t.encoder_end(encoder, chain);
+        }
     }
 
     /// Whether the buffers `pass` writes have different sizes at the current render size: then
@@ -4936,6 +5029,36 @@ impl PackPost {
         let mut sizes = pass.writes.iter().map(|&(_, b)| targets.sizes[b]);
         let first = sizes.next();
         !pass.group.shadow() && pass.group != Group::Final && sizes.any(|s| Some(s) != first)
+    }
+
+    /// For each pass this frame runs, in order, the buffers whose alt side it shows (it writes
+    /// or flips them) and those it overwrites whole (`carry`); a stage's flips (`deferred_pre`,
+    /// `composite_pre`) come as a pass of their own before its first pass. A compute pass
+    /// shows none: it writes images, which are main.
+    fn alt_shown(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
+        let mut seen = (false, false);
+        (self.passes.iter())
+            .filter(move |p| {
+                !(p.group == Group::Setup && !self.setup_pending) && !self.sizes_differ(p)
+            })
+            .flat_map(move |p| {
+                let stage = match p.group {
+                    Group::Deferred if !seen.0 => {
+                        seen.0 = true;
+                        self.deferred_pre
+                    }
+                    Group::Composite if !seen.1 => {
+                        seen.1 = true;
+                        self.composite_pre
+                    }
+                    _ => 0,
+                };
+                let shown = match p.pipeline {
+                    Pipeline::Compute { .. } => 0,
+                    Pipeline::Render(_) => p.written | p.flip,
+                };
+                [(stage, 0), (shown, p.whole)]
+            })
     }
 
     /// Whether the pack draws terrain itself, or has nothing draw it.
@@ -5385,17 +5508,48 @@ impl PackPost {
         // Every frame starts on A. A buffer that isn't cleared and ended the last frame on B has B
         // copied back to A, and B keeps what was last written into it: a model that fits Iris 1.11.7's
         // values in probe packs of our own (#9009), not a documented Iris rule. colortex0's A is
-        // overwritten by the world below.
-        for b in (1..BUFFERS).filter(|&b| self.main & 1 << b != 0 && self.clears[b].is_none()) {
-            if let Some([a, b_side]) = &targets.color[b] {
+        // overwritten by the world below. Timed as a span of its own where the device stamps
+        // between passes: no pass's time holds them.
+        let sides_stay = carry::no_flip_copy();
+        let uncleared = (1..BUFFERS)
+            .filter(|&b| self.clears[b].is_none())
+            .fold(0u16, |m, b| m | 1 << b);
+        // `HORIZON_SHADER_PACK_NO_FLIP_COPY` leaves those buffers' sides where they are instead:
+        // a buffer flipped an odd number of times in the last frame has its main side copied to
+        // alt, which leaves both sides holding what the copy back to A and the start on A do.
+        // Unless the frame's first pass to show alt overwrites it whole (`carry`): passes read,
+        // draw into and bind as images main alone, so every pixel comes out as with the copy,
+        // while what alt holds until then is never seen. Buffers bound as images always get the
+        // copy: an image may write a three-channel buffer's alpha, which passes keep.
+        let copied = if sides_stay {
+            let flipped = (self.main ^ self.main_at_start) & uncleared;
+            let whole = match flipped {
+                0 => 0,
+                _ => carry::first_shown(flipped & !self.storage, self.alt_shown()).0,
+            };
+            flipped & !whole
+        } else {
+            self.main & uncleared
+        };
+        let span = match &mut self.timing {
+            Some(t) if copied != 0 => t.encoder_begin(encoder, "B to A copies"),
+            _ => None,
+        };
+        for b in (1..BUFFERS).filter(|b| copied & 1 << b != 0) {
+            if let Some(sides) = &targets.color[b] {
+                let main = usize::from(self.main & 1 << b != 0);
                 encoder.copy_texture_to_texture(
-                    b_side.texture().as_image_copy(),
-                    a.texture().as_image_copy(),
-                    a.texture().size(),
+                    sides[main].texture().as_image_copy(),
+                    sides[main ^ 1].texture().as_image_copy(),
+                    sides[main].texture().size(),
                 );
             }
         }
-        self.main = 0;
+        if let Some(t) = &mut self.timing {
+            t.encoder_end(encoder, span);
+        }
+        self.main = if sides_stay { self.main & uncleared } else { 0 };
+        self.main_at_start = self.main;
         let main = |m: u16, i: usize| usize::from(m & 1 << i != 0);
         let view = |m: u16, i: usize, alt: bool| {
             targets.color[i]
@@ -5462,8 +5616,26 @@ impl PackPost {
         let limits = device.limits();
         let max_attachments = (limits.max_color_attachments as usize).min(8);
         // The buffers the blit doesn't clear, and the other texture of every cleared buffer.
-        let alt_clears = (0..BUFFERS)
+        let doubled_clears = (0..BUFFERS)
             .filter(|&b| self.clears[b].is_some() && self.doubled & 1 << b != 0)
+            .fold(0u16, |m, b| m | 1 << b);
+        // `HORIZON_SHADER_PACK_NO_ALT_CLEAR` leaves the clear out where no pass shows that side
+        // this frame, or the first to show it overwrites it whole (`carry`): passes read, draw
+        // into and bind as images main alone, so every pixel comes out as with the clear, while
+        // what alt holds until then is never seen. Each frame decides again, so one that shows
+        // it otherwise has it cleared. Buffers bound as images always get it: an image may write
+        // a three-channel buffer's alpha, which passes keep.
+        let unseen = match doubled_clears {
+            0 => 0,
+            _ if carry::no_alt_clear() => {
+                let (whole, never) =
+                    carry::first_shown(doubled_clears & !self.storage, self.alt_shown());
+                whole | never
+            }
+            _ => 0,
+        };
+        let alt_clears = (0..BUFFERS)
+            .filter(|&b| doubled_clears & !unseen & 1 << b != 0)
             .filter(|&b| view(self.main, b, true).is_some())
             .map(|b| (b, true));
         let mut by_size: Vec<([u32; 2], Vec<(usize, bool)>)> = Vec::new();
@@ -5595,7 +5767,10 @@ impl PackPost {
         });
         let mut water_drawn = self.water.is_none() && self.weather.is_none() && !late_entities;
         let mut shadow_drawn = false;
-        for pass in &mut passes {
+        for k in 0..passes.len() {
+            // The passes after this one, which the mip chains it asks for may still serve.
+            let (done, later) = passes.split_at_mut(k + 1);
+            let pass = &mut done[k];
             if pass.group == Group::Setup && !self.setup_pending {
                 continue;
             }
@@ -5634,10 +5809,30 @@ impl PackPost {
                 continue;
             }
             let stale = pass.mipmaps & self.mipped & !self.mips_valid;
-            for b in (0..BUFFERS).filter(|b| stale & 1 << b != 0) {
+            // Only a chain some pass reads past its first level changes a pixel: the others
+            // aren't made (`deep_reads`), and the passes binding the buffer meanwhile read its
+            // first level alone, the same texels as the chain's first level. Composite and
+            // final passes come after all of the game's draws, so the passes after them are
+            // all that may bind the chain while it stays current; before them, a draw may too.
+            // A compute job `dispatch` may skip writes nothing then, so its writes don't count.
+            let make = if stale == 0 {
+                0
+            } else {
+                let most = device.limits().max_compute_workgroups_per_dimension;
+                let runs = |q: &&Pass| {
+                    !(q.group == Group::Setup && !self.setup_pending) && !self.sizes_differ(q)
+                };
+                let later = (later.iter())
+                    .filter(runs)
+                    .flat_map(|q| q.compute.iter().chain(std::iter::once(q)))
+                    .map(|q| (q.deep, q.written, !q.pipeline.may_skip(size, most)));
+                let asking = (pass.deep, pass.written);
+                deep_reads::chains_to_make(pass.group, stale, asking, later)
+            };
+            for b in (0..BUFFERS).filter(|b| make & 1 << b != 0) {
                 self.mipmap(encoder, b);
             }
-            self.mips_valid |= stale;
+            self.mips_valid |= make;
             let final_pass = pass.group == Group::Final;
             // A pass writing buffers of a size of their own draws at that size (they share it).
             // `final` draws the picture at the world's size; a copy takes it to the window.
