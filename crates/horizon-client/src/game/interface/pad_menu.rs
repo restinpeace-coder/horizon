@@ -20,6 +20,9 @@ mod keys;
 #[cfg(test)]
 #[path = "pad_menu/mod_screen_tests.rs"]
 mod mod_screen_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#[path = "pad_menu/tab_drop_tests.rs"]
+mod tab_drop_tests;
 
 use super::event_loop::EventLoopCtl;
 use super::{Game, Screen, books::BookScreen, editor_overlay::EditorOverlay, key_focus};
@@ -1344,6 +1347,10 @@ impl Game<'_> {
     }
 
     fn pad_focus_on(&mut self, event_loop: &dyn EventLoopCtl, target: Target) {
+        self.focus_on(event_loop, target, true);
+    }
+
+    fn focus_on(&mut self, event_loop: &dyn EventLoopCtl, target: Target, move_pointer: bool) {
         let target = self.pad_reveal(target);
         self.pad.menu.shortcut_focus = None;
         let left = self.pad.menu.focus.replace(target);
@@ -1353,7 +1360,7 @@ impl Game<'_> {
         }
         self.pad.menu.pending = None;
         self.pad.menu.nudge = None;
-        if !self.pad.menu.held[0] {
+        if move_pointer && !self.pad.menu.held[0] {
             self.pad_pointer_to(event_loop, target.center());
         }
         if self.pad.menu.keyboard {
