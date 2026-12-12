@@ -371,6 +371,32 @@ fn a_failed_request_while_stopping_ends_as_cancelled() {
 }
 
 #[test]
+fn missing_windows_server_slices_name_the_build_and_archives() {
+    let fixture = Fixture::new();
+    let sdk = fixture.sdk(&[]).unwrap();
+    let refusal = slices_in(
+        &fixture.scratch.path().join("prebuilt"),
+        &sdk,
+        &fixture.base(),
+        Route::Engine,
+        "x86_64-pc-windows-gnu",
+        Side::Server,
+        &|_| {},
+        &|| Ok(()),
+    )
+    .unwrap_err();
+    assert!(matches!(refusal, Refusal::Refused { .. }));
+    let message = refusal.to_string();
+    assert!(message.contains(sdk.commit()), "{message}");
+    for kind in ["runtime", "api", "engine"] {
+        assert!(
+            message.contains(&format!("{kind}-x86_64-pc-windows-gnu-server.tar.xz")),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn the_api_route_fetches_its_two_slices_only_and_reuses_them_on_their_stamps() {
     let fixture = Fixture::new();
     // The engine slice is listed but not published: the API route never asks for it.
