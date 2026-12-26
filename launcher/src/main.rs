@@ -33,6 +33,7 @@ mod gamepad;
 mod gamescope;
 mod github_mods_page;
 mod glass_account;
+mod glass_custom_account;
 mod glass_home;
 mod glass_home_lists;
 mod glass_home_mods;
@@ -611,6 +612,9 @@ struct Launcher {
     args_input: line_edit::LineEdit,
     args_focused: bool,
     args_focus: FocusHandle,
+    /// Settings' "Sign in on another server" card: a custom Yggdrasil server's login
+    /// (`glass_custom_account`).
+    server_sign_in: glass_custom_account::ServerSignIn,
     /// Settings' Proxy field, the same way (`proxy`).
     proxy_input: line_edit::LineEdit,
     proxy_focused: bool,

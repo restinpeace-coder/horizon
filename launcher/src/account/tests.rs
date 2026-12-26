@@ -367,6 +367,7 @@ fn secrets(token: &str, owns: bool) -> Secrets {
         owns,
         // Never answered: Play asks the services, as before the answer was kept.
         owns_checked_at: 0,
+        provider: None,
     }
 }
 
@@ -1022,6 +1023,7 @@ fn accounts_keep_secrets_in_the_store_only() {
         xuid: None,
         owns: true,
         owns_checked_at: 0,
+        provider: None,
     };
     accounts.add(&store, account.clone(), &secrets).unwrap();
     assert_eq!(accounts.selected(), Some(&account));
@@ -4644,4 +4646,47 @@ fn unexpired_token_returning_401_is_refreshed_and_retried() {
             .count(),
         2
     );
+}
+
+/// A custom server's account keeps its server in its secrets, and the game's session file names
+/// that server and says it is no Microsoft session.
+#[test]
+fn a_custom_server_account_hands_its_server_to_the_game() {
+    let secrets = Secrets {
+        refresh_token: String::new(),
+        sign_in_required: false,
+        minecraft_token: "ygg-token".into(),
+        minecraft_expires_at: now() + 14_400,
+        xuid: None,
+        owns: true,
+        owns_checked_at: 0,
+        provider: Some(yggdrasil::Provider {
+            api_root: "https://drasl.example.com/authlib-injector".into(),
+            client_token: "client".into(),
+            name: "Drasl".into(),
+        }),
+    };
+    let text = serde_json::to_string(&secrets).unwrap();
+    let back: Secrets = serde_json::from_str(&text).unwrap();
+    assert_eq!(back.provider, secrets.provider);
+    // Secrets written before custom servers existed have none.
+    let old = r#"{"refresh_token":"r","minecraft_token":"t","minecraft_expires_at":1}"#;
+    assert_eq!(serde_json::from_str::<Secrets>(old).unwrap().provider, None);
+
+    let dir = std::env::temp_dir().join(format!("hz-ygg-session-{}", std::process::id()));
+    let account = Account {
+        uuid: "069a79f444e94726a5befca90e38aaf5".into(),
+        name: "Notch".into(),
+        skin: None,
+        cape: None,
+    };
+    let path = write_session_file(&dir, &account, &secrets).unwrap();
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(file["user_type"], "yggdrasil");
+    assert_eq!(
+        file["auth_server"],
+        "https://drasl.example.com/authlib-injector"
+    );
+    assert_eq!(file["access_token"], "ygg-token");
 }

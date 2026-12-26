@@ -12,12 +12,19 @@ impl Launcher {
     pub(super) fn glass_account(&mut self, cx: &mut Context<Self>) -> Div {
         let wide = self.window_width >= crate::glass_home::WIDE;
         // Signed out, "who plays" would only repeat the Microsoft card's call to sign in.
+        let server = self.glass_server_card(cx);
         if self.accounts.selected().is_none() {
-            return div().child(self.glass_microsoft_card(cx).w_full());
+            let microsoft = self.glass_microsoft_card(cx);
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(microsoft.w_full())
+                .child(server.w_full());
         }
         let left = self.glass_who_plays();
         let right = self.glass_microsoft_card(cx);
-        if wide {
+        let main = if wide {
             div()
                 .flex()
                 .flex_row()
@@ -31,7 +38,13 @@ impl Launcher {
                 .gap(px(16.))
                 .child(left.w_full().min_w_0().p(px(20.)))
                 .child(right.w_full())
-        }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(main)
+            .child(server.w_full())
     }
 
     /// The player now.

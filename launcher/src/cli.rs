@@ -131,6 +131,18 @@ enum AccountCmd {
         #[arg(long = "for")]
         target: Option<String>,
     },
+    /// Sign in on a custom authentication server (Drasl, Ely.by, any authlib-injector server)
+    /// instead of Microsoft: no Microsoft account or ownership check. The password is read from
+    /// HORIZON_AUTH_PASSWORD, else from the first line of standard input
+    AddServer {
+        /// The server's address (https://drasl.example.com) or `ely.by`
+        server: String,
+        /// Your login there: an email, or the player's name
+        username: String,
+        /// The profile to play as, when the account has several
+        #[arg(long)]
+        profile: Option<String>,
+    },
     /// Renew an account's session now, even when its access token is still fresh
     Refresh { who: String },
     /// Renew an account's session for a game already running: prints the read-once session file
@@ -2241,6 +2253,7 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                         "name": a.name, "uuid": a.uuid,
                         "selected": accounts.selected.as_ref() == Some(&a.uuid),
                         "authentication": status,
+                        "server": account::server_name(account::store(), &a.uuid),
                     })).collect::<Vec<_>>(),
                     "sign_in_configured": account::client_id().is_some(),
                     "owner": store.is_some_and(|store| accounts.has_owner(store)),
@@ -2262,7 +2275,10 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                         account::session::State::Retry => format!(": {}", status.message),
                         _ => String::new(),
                     };
-                    println!("{mark} {}  {}  {}{why}", a.name, a.uuid, status.label());
+                    let on = account::server_name(account::store(), &a.uuid)
+                        .map(|n| format!("  [{n}]"))
+                        .unwrap_or_default();
+                    println!("{mark} {}  {}  {}{on}{why}", a.name, a.uuid, status.label());
                 }
                 if !accounts.has_owner(store.expect("accounts were listed")) {
                     println!(
@@ -2271,6 +2287,44 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                         tr(backend::SIGN_IN_HINT)
                     );
                 }
+            }
+        }
+        AccountCmd::AddServer {
+            server,
+            username,
+            profile,
+        } => {
+            let password = match std::env::var("HORIZON_AUTH_PASSWORD") {
+                Ok(p) if !p.is_empty() => p,
+                _ => {
+                    eprintln!("Password for {username} (it is not hidden; prefer HORIZON_AUTH_PASSWORD):");
+                    let mut line = String::new();
+                    std::io::stdin()
+                        .read_line(&mut line)
+                        .map_err(|e| e.to_string())?;
+                    line.trim_end_matches(['\r', '\n']).to_owned()
+                }
+            };
+            let found = account::yggdrasil::discover(&server)?;
+            let signed_in = account::add_server_account(
+                &mut accounts,
+                account::store(),
+                &found,
+                &username,
+                &password,
+                profile.as_deref(),
+            )?;
+            accounts.save()?;
+            if as_json {
+                json(serde_json::json!({
+                    "signed_in": signed_in.uuid,
+                    "server": found.name,
+                }));
+            } else {
+                println!("Signed in as {} on {}.", signed_in.name, found.name);
+            }
+            if let Some(said) = account::no_keychain(std::slice::from_ref(&signed_in)) {
+                eprintln!("{said}");
             }
         }
         AccountCmd::Refresh { who } => {

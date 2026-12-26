@@ -13,6 +13,7 @@
 //! The Azure app (client ID) is Horizon's own and is configuration: `HORIZON_MSA_CLIENT_ID` at
 //! build time, or at run time to override it. Without one, sign-in says it is not configured.
 pub mod session;
+pub mod yggdrasil;
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -887,6 +888,11 @@ pub struct Secrets {
     /// accounts saved before it existed, which are asked at their next Play).
     #[serde(default)]
     owns_checked_at: u64,
+    /// The custom Yggdrasil server this account signed in on (Drasl, Ely.by, …), none for a
+    /// Microsoft account. With one, `minecraft_token` is that server's access token and there is
+    /// no Microsoft refresh token (`yggdrasil`).
+    #[serde(default)]
+    provider: Option<yggdrasil::Provider>,
 }
 fn owned_at_sign_in() -> bool {
     true
@@ -932,13 +938,16 @@ impl Secrets {
             xuid: mc.xuid,
             owns: true,
             owns_checked_at: now(),
+            provider: None,
         }
     }
 
     /// Whether Play may start on what is kept, without asking the services, at `now`: a token
     /// that needs no renewal and an "owns the game" answer younger than [`OWNERSHIP_TRUSTED`].
     fn trusted_at(&self, now: u64) -> bool {
-        self.owns
+        // A custom server's account is asked every time: its token can be revoked at any moment.
+        self.provider.is_none()
+            && self.owns
             && !self.sign_in_required
             && !self.token_due(now)
             && now
@@ -1028,6 +1037,10 @@ fn check_with(
     force: bool,
     progress: &dyn Fn(session::Phase),
 ) -> Check {
+    // A custom server's account is checked by that server alone: no Microsoft, no ownership.
+    if secrets.provider.is_some() {
+        return yggdrasil::check(account, secrets);
+    }
     if secrets.sign_in_required {
         return Check::NoAnswer(SIGN_IN_AGAIN.into(), secrets);
     }
@@ -2721,6 +2734,27 @@ fn secrets_in(store: &dyn SecretStore, uuid: &str) -> Option<Secrets> {
         .and_then(|s| serde_json::from_str(&s).ok())
 }
 
+/// The name of the custom Yggdrasil server `uuid`'s account signed in on (Drasl, Ely.by, …):
+/// none for a Microsoft account, or one whose secrets can't be read.
+pub fn server_name(store: &dyn SecretStore, uuid: &str) -> Option<String> {
+    secrets_in(store, uuid)?.provider.map(|p| p.name)
+}
+
+/// Signs in on a custom Yggdrasil server and keeps the account, selected, like a Microsoft
+/// sign-in does (`AccountCmd::SignIn`): its secrets in `store`, its name in `accounts`.
+pub fn add_server_account(
+    accounts: &mut Accounts,
+    store: &dyn SecretStore,
+    server: &yggdrasil::Server,
+    username: &str,
+    password: &str,
+    profile: Option<&str>,
+) -> Result<Account, String> {
+    let (account, secrets) = yggdrasil::sign_in(server, username, password, profile)?;
+    accounts.add(store, account.clone(), &secrets)?;
+    Ok(account)
+}
+
 impl Accounts {
     pub(crate) fn path() -> PathBuf {
         crate::backend::data_dir().join("accounts.json")
@@ -3146,7 +3180,11 @@ fn launch_inner(
                 if plays {
                     pass.session = Some((renewed.clone(), secrets.clone()));
                 }
-                pass.owner = Some((renewed, secrets.clone()));
+                // Only a Microsoft account authorizes downloading Mojang's files: a custom
+                // server's token is never sent to Mojang.
+                if secrets.provider.is_none() {
+                    pass.owner = Some((renewed, secrets.clone()));
+                }
                 (None, secrets)
             }
             Check::DoesNot(secrets) => (Some(DOES_NOT_OWN.to_string()), secrets),
@@ -3248,13 +3286,24 @@ pub fn write_session_file(
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&path).map_err(|e| e.to_string())?;
-    let body = json!({
-        "name": account.name,
-        "uuid": account.uuid,
-        "access_token": secrets.minecraft_token,
-        "user_type": "msa",
-        "xuid": secrets.xuid,
-    });
+    // A custom server's account tells the game which server to join and sign chat with.
+    let body = match &secrets.provider {
+        Some(provider) => json!({
+            "name": account.name,
+            "uuid": account.uuid,
+            "access_token": secrets.minecraft_token,
+            "user_type": "yggdrasil",
+            "auth_server": provider.api_root,
+            "auth_server_name": provider.name,
+        }),
+        None => json!({
+            "name": account.name,
+            "uuid": account.uuid,
+            "access_token": secrets.minecraft_token,
+            "user_type": "msa",
+            "xuid": secrets.xuid,
+        }),
+    };
     std::io::Write::write_all(&mut file, body.to_string().as_bytes()).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -3713,6 +3762,15 @@ fn java_player_with(
         .or(pass.owner)
         .or_else(kept)
         .ok_or_else(|| NoOwner::default().to_string())?;
+    // Java Edition's own libraries would send this token to Mojang: a custom server's account
+    // can't play it (that takes authlib-injector in the game, which Horizon doesn't add).
+    if secrets.provider.is_some() {
+        return Err(
+            "Java Edition can't use an account from another authentication server here. \
+             Select a Microsoft account for it."
+                .into(),
+        );
+    }
     Ok(crate::java_launch::Player {
         name: account.name,
         uuid: account.uuid,

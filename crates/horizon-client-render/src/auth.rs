@@ -1,8 +1,13 @@
-//! The Microsoft account the launcher signed in, handed over in a session
-//! file (docs/microsoft-account.md), and the Minecraft services call
+//! The account the launcher signed in, handed over in a session file
+//! (docs/microsoft-account.md), and the Minecraft services call
 //! online-mode servers need: authlib's MinecraftServicesSessionService.joinServer
 //! through the services discovery document. The access token stays in this
 //! process's memory: it is never logged, printed or written anywhere.
+//!
+//! A session with an `api_root` belongs to a custom Yggdrasil server (Drasl, Ely.by, anything
+//! authlib-injector compatible) instead of Microsoft: the join, the chat signing keys and the
+//! textures go to that server's API root, as authlib-injector sends them, and its skin domains
+//! are allowed for textures.
 use std::{
     path::Path,
     sync::{Arc, Mutex, OnceLock, TryLockError},
@@ -19,6 +24,8 @@ pub struct AuthSession {
     pub name: String,
     pub uuid: u128,
     pub xuid: Option<String>,
+    /// The custom Yggdrasil server's API root (no trailing slash); none for a Microsoft account.
+    pub api_root: Option<String>,
     access_token: String,
 }
 impl std::fmt::Debug for AuthSession {
@@ -26,6 +33,7 @@ impl std::fmt::Debug for AuthSession {
         f.debug_struct("AuthSession")
             .field("name", &self.name)
             .field("uuid", &horizon_protocol::crypto::uuid_string(self.uuid))
+            .field("api_root", &self.api_root)
             .field("access_token", &"<hidden>")
             .finish()
     }
@@ -46,6 +54,7 @@ impl AuthSession {
             name: name.to_owned(),
             uuid,
             xuid: None,
+            api_root: None,
             access_token: access_token.to_owned(),
         }
     }
@@ -53,7 +62,8 @@ impl AuthSession {
     pub fn access_token(&self) -> &str {
         &self.access_token
     }
-    /// The session file's JSON: {"name", "uuid", "access_token", "user_type": "msa", "xuid"}.
+    /// The session file's JSON: {"name", "uuid", "access_token", "user_type": "msa", "xuid"}, or
+    /// for a custom server's account `"user_type": "yggdrasil"` and `"auth_server"` (its API root).
     pub fn parse(text: &str) -> Result<Self, String> {
         let v: serde_json::Value =
             serde_json::from_str(text).map_err(|_| "the session is not valid JSON")?;
@@ -68,13 +78,24 @@ impl AuthSession {
         let access_token = field("access_token")
             .filter(|t| !t.is_empty())
             .ok_or("the session has no access token")?;
-        if field("user_type").is_some_and(|t| t != "msa") {
-            return Err("the session is not a Microsoft account session".into());
-        }
+        let api_root = match field("user_type") {
+            Some("yggdrasil") => {
+                let root = field("auth_server")
+                    .map(|r| r.trim_end_matches('/'))
+                    .filter(|r| r.starts_with("https://") || r.starts_with("http://"))
+                    .ok_or("the session names no authentication server")?;
+                Some(root.to_owned())
+            }
+            Some(other) if other != "msa" => {
+                return Err("the session is not a Microsoft account session".into());
+            }
+            _ => None,
+        };
         Ok(Self {
             name: name.to_owned(),
             uuid,
             xuid: field("xuid").map(str::to_owned),
+            api_root,
             access_token: access_token.to_owned(),
         })
     }
@@ -127,7 +148,84 @@ static CURRENT: OnceLock<Arc<AuthSession>> = OnceLock::new();
 
 /// The account this game was started with (set once at start).
 pub fn set_current(session: AuthSession) {
+    if let Some(root) = &session.api_root {
+        allow_server_skin_domains(root);
+    }
     let _ = CURRENT.set(Arc::new(session));
+}
+
+// ----- Custom Yggdrasil servers -----------------------------------------------------------------
+
+/// The hosts a custom server's textures may come from: authlib-injector's `skinDomains`. A name
+/// that starts with a dot matches that domain's subdomains too, any other the host exactly.
+static SKIN_DOMAINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The host of an `http(s)` URL, lower case; none for anything else, or a URL with a user part
+/// (`https://allowed.example@evil.example/`).
+fn url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority.rsplit_once(':').map_or(authority, |(h, port)| {
+        if port.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            authority
+        }
+    });
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// authlib-injector's `isWhitelistedDomain`.
+fn domain_matches(host: &str, domain: &str) -> bool {
+    let domain = domain.to_ascii_lowercase();
+    host == domain || (domain.starts_with('.') && host.ends_with(&domain))
+}
+
+/// Whether the player's custom server allows textures from `url`'s host.
+pub fn custom_texture_host(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    SKIN_DOMAINS
+        .lock()
+        .is_ok_and(|domains| domains.iter().any(|d| domain_matches(&host, d)))
+}
+
+/// The server's own host is allowed at once; its metadata's `skinDomains` are added when the
+/// document arrives (a background request: a server that is down never holds the game start).
+fn allow_server_skin_domains(root: &str) {
+    if let (Some(host), Ok(mut domains)) = (url_host(root), SKIN_DOMAINS.lock()) {
+        domains.push(host);
+    }
+    let root = root.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("Skin domains".into())
+        .spawn(move || {
+            let Some(meta) = agent()
+                .get(&root)
+                .call()
+                .ok()
+                .and_then(|r| r.into_string().ok())
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            else {
+                return;
+            };
+            let listed: Vec<String> = meta
+                .get("skinDomains")
+                .and_then(|d| d.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.as_str().map(str::to_owned))
+                .collect();
+            if let Ok(mut domains) = SKIN_DOMAINS.lock() {
+                domains.extend(listed);
+            }
+        });
 }
 pub fn current() -> Option<Arc<AuthSession>> {
     CURRENT.get().cloned()
@@ -383,6 +481,10 @@ pub fn endpoint(doc: &serde_json::Value, service: &str, name: &str) -> Option<St
 /// to no actions, as vanilla does. Blocks: call it off the main thread.
 pub fn fetch_account_status(session: &AuthSession) -> crate::ban_notice::AccountStatus {
     use crate::ban_notice::{AccountStatus, parse_profile_actions, parse_properties};
+    // A custom server has no Minecraft services: no bans or restrictions to read.
+    if session.api_root.is_some() {
+        return AccountStatus::default();
+    }
     let Ok(doc) = discovery() else {
         return AccountStatus::default();
     };
@@ -454,8 +556,14 @@ pub fn join_server(session: &AuthSession, server_hash: &str) -> Result<(), JoinE
 
 fn join_server_once(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
     drop(WARMING.lock().unwrap_or_else(|e| e.into_inner()));
-    let doc = discovery()?;
-    let url = endpoint(&doc, "session", "join").ok_or(JoinError::Unavailable)?;
+    let url = match &session.api_root {
+        // authlib-injector's `YggdrasilMinecraftSessionService.joinServer`.
+        Some(root) => format!("{root}/sessionserver/session/minecraft/join"),
+        None => {
+            let doc = discovery()?;
+            endpoint(&doc, "session", "join").ok_or(JoinError::Unavailable)?
+        }
+    };
     match agent()
         .post(&url)
         .set("Content-Type", "application/json; charset=utf-8")
@@ -578,8 +686,14 @@ pub fn parse_certificates(body: &str) -> Option<ChatKeyPair> {
 /// UserApiService.getKeyPair: the certificates endpoint, POSTed with the
 /// access token.
 pub fn fetch_chat_keys(session: &AuthSession) -> Result<ChatKeyPair, JoinError> {
-    let doc = discovery()?;
-    let url = endpoint(&doc, "player", "getCertificates").ok_or(JoinError::Unavailable)?;
+    let url = match &session.api_root {
+        // The profile key endpoint of authlib-injector's API root (`feature.enable_profile_key`).
+        Some(root) => format!("{root}/minecraftservices/player/certificates"),
+        None => {
+            let doc = discovery()?;
+            endpoint(&doc, "player", "getCertificates").ok_or(JoinError::Unavailable)?
+        }
+    };
     let body = match agent()
         .post(&url)
         .set("Authorization", &format!("Bearer {}", session.access_token))
@@ -695,6 +809,28 @@ const MINECRAFT_PROFILE: &str = "https://api.minecraftservices.com/minecraft/pro
 /// Single-player and integrated servers often send no `textures` property, or
 /// one without the equipped cape; the client asks the profile endpoint once.
 pub fn own_textures(session: &AuthSession) -> Option<crate::skins::Textures> {
+    if let Some(root) = &session.api_root {
+        // A custom server's session server names the profile's `textures` property.
+        let url = format!(
+            "{root}/sessionserver/session/minecraft/profile/{:032x}?unsigned=true",
+            session.uuid
+        );
+        let body = agent().get(&url).call().ok()?.into_string().ok()?;
+        let profile: serde_json::Value = serde_json::from_str(&body).ok()?;
+        let value = profile
+            .get("properties")?
+            .as_array()?
+            .iter()
+            .find(|p| p.get("name").and_then(|n| n.as_str()) == Some("textures"))?
+            .get("value")?
+            .as_str()?
+            .to_owned();
+        return Some(crate::skins::unpack(
+            &value,
+            crate::skins::Signature::Unsigned,
+            crate::skins::texture_uris(),
+        ));
+    }
     let response = agent()
         .get(MINECRAFT_PROFILE)
         .set("Authorization", &format!("Bearer {}", session.access_token))
@@ -1217,5 +1353,36 @@ mod tests {
             Some("https://s/join")
         );
         assert_eq!(endpoint(&doc, "session", "verify"), None);
+    }
+    #[test]
+    fn a_custom_server_session_names_its_server() {
+        let text = r#"{"name":"Alex","uuid":"069a79f444e94726a5befca90e38aaf5","access_token":"t","user_type":"yggdrasil","auth_server":"https://drasl.example.com/authlib-injector/"}"#;
+        let session = AuthSession::parse(text).unwrap();
+        assert_eq!(
+            session.api_root.as_deref(),
+            Some("https://drasl.example.com/authlib-injector")
+        );
+        // A Microsoft session has none, and a custom one without a server is no session.
+        let msa = r#"{"name":"A","uuid":"069a79f444e94726a5befca90e38aaf5","access_token":"t","user_type":"msa"}"#;
+        assert_eq!(AuthSession::parse(msa).unwrap().api_root, None);
+        let nowhere = r#"{"name":"A","uuid":"069a79f444e94726a5befca90e38aaf5","access_token":"t","user_type":"yggdrasil"}"#;
+        assert!(AuthSession::parse(nowhere).is_err());
+        let odd = r#"{"name":"A","uuid":"069a79f444e94726a5befca90e38aaf5","access_token":"t","user_type":"yggdrasil","auth_server":"ftp://x"}"#;
+        assert!(AuthSession::parse(odd).is_err());
+    }
+
+    #[test]
+    fn skin_domains_match_like_authlib_injector() {
+        assert!(domain_matches("ely.by", "ely.by"));
+        assert!(!domain_matches("cdn.ely.by", "ely.by"));
+        assert!(domain_matches("cdn.ely.by", ".ely.by"));
+        assert!(!domain_matches("evil-ely.by", ".ely.by"));
+        assert_eq!(
+            url_host("http://Ely.by:8080/storage/skins/a.png").as_deref(),
+            Some("ely.by")
+        );
+        // A user part could dress one host up as another.
+        assert_eq!(url_host("https://ely.by@evil.example/skin.png"), None);
+        assert_eq!(url_host("ftp://ely.by/skin.png"), None);
     }
 }

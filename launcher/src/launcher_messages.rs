@@ -136,6 +136,16 @@ impl Launcher {
                 Msg::AccountRefreshed(uuid, generation, status) => {
                     self.apply_account_status(uuid, generation, status, true);
                 }
+                Msg::ServerSignIn(result) => {
+                    let signed_in = result.is_ok();
+                    self.server_sign_in.finished(result);
+                    if signed_in {
+                        self.accounts = Accounts::load();
+                        self.owner = Some(true);
+                        self.load_profile_heads();
+                        self.load_auth_statuses(false);
+                    }
+                }
                 Msg::AccountRemoved(uuid, generation, result) => {
                     if self.auth_busy.get(&uuid) != Some(&generation) {
                         continue;
