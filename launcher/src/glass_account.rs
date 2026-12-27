@@ -12,12 +12,19 @@ impl Launcher {
     pub(super) fn glass_account(&mut self, cx: &mut Context<Self>) -> Div {
         let wide = self.window_width >= crate::glass_home::WIDE;
         // Signed out, "who plays" would only repeat the Microsoft card's call to sign in.
+        let server = self.glass_server_card(cx);
         if self.accounts.selected().is_none() {
-            return div().child(self.glass_microsoft_card(cx).w_full());
+            let microsoft = self.glass_microsoft_card(cx);
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(microsoft.w_full())
+                .child(server.w_full());
         }
         let left = self.glass_who_plays();
         let right = self.glass_microsoft_card(cx);
-        if wide {
+        let main = if wide {
             div()
                 .flex()
                 .flex_row()
@@ -31,7 +38,13 @@ impl Launcher {
                 .gap(px(16.))
                 .child(left.w_full().min_w_0().p(px(20.)))
                 .child(right.w_full())
-        }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(main)
+            .child(server.w_full())
     }
 
     /// The player now.
@@ -41,20 +54,29 @@ impl Launcher {
             Some(a) => (
                 Some(a.uuid.clone()),
                 a.name.clone(),
-                match self.auth_status.get(&a.uuid) {
-                    Some(status)
-                        if cfg!(target_os = "macos")
-                            && status.state == account::session::State::SignInRequired =>
-                    {
-                        (Tone::Off, tr(status.label()))
-                    }
-                    _ => (Tone::Live, tr("Microsoft account · online servers too")),
+                match self.server_of(&a.uuid) {
+                    Some(server) => (
+                        Tone::Live,
+                        format!("{server} · {}", tr("account on another server")),
+                    ),
+                    None => match self.auth_status.get(&a.uuid) {
+                        Some(status)
+                            if cfg!(target_os = "macos")
+                                && status.state == account::session::State::SignInRequired =>
+                        {
+                            (Tone::Off, tr(status.label()).to_string())
+                        }
+                        _ => (
+                            Tone::Live,
+                            tr("Microsoft account · online servers too").to_string(),
+                        ),
+                    },
                 },
             ),
             None => (
                 None,
                 tr("Sign in with Microsoft").to_string(),
-                (Tone::Off, tr(account::NEEDS_OWNER)),
+                (Tone::Off, tr(account::NEEDS_OWNER).to_string()),
             ),
         };
         let head = div()

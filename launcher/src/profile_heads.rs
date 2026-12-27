@@ -61,10 +61,16 @@ impl Heads {
             );
             let (account, resources, tx) = (account.clone(), resources.clone(), tx.clone());
             std::thread::spawn(move || {
-                let (face, failed) = horizon_launcher::heads::profile_face(
+                // A custom server's skins come from the hosts it lists (the keychain: a worker).
+                let hosts = horizon_launcher::account::skin_hosts(
+                    horizon_launcher::account::store(),
+                    &account.uuid,
+                );
+                let (face, failed) = horizon_launcher::heads::profile_face_on(
                     &account,
                     &backend::data_dir().join("profile-heads"),
                     &resources,
+                    &hosts,
                 );
                 let _ = tx.send(Msg::AccountHead(account.uuid, url, face, failed));
             });

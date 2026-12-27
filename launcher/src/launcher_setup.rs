@@ -275,6 +275,7 @@ impl Launcher {
             }),
             cert_focus: cx.focus_handle(),
             settings_baseline,
+            server_sign_in: glass_custom_account::ServerSignIn::new(cx),
             settings,
             settings_save_error: migration_error.or(consent_error),
             links: backend::Links::default(),
@@ -301,6 +302,7 @@ impl Launcher {
             #[cfg(target_os = "linux")]
             storage_note: None,
             auth_status: HashMap::new(),
+            account_servers: HashMap::new(),
             auth_progress: HashMap::new(),
             profile_heads: profile_heads::Heads::default(),
             auth_checked: None,

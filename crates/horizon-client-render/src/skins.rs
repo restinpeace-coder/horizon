@@ -283,7 +283,9 @@ pub fn unpack(value: &str, signature: Signature, valid_uris: &[impl AsRef<str>])
         };
         let allowed = valid_uris
             .iter()
-            .any(|u| url.starts_with(&u.as_ref().replace("{textureId}", "")));
+            .any(|u| url.starts_with(&u.as_ref().replace("{textureId}", "")))
+            // A custom Yggdrasil server's skin domains (`auth::custom_texture_host`).
+            || crate::auth::custom_texture_host(url);
         if !allowed {
             return empty;
         }

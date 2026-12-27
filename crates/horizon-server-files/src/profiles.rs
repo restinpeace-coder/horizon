@@ -175,6 +175,48 @@ pub fn fetch_profile_key_keys(discovery: &str) -> Result<Vec<RsaPublicKey>, &'st
     fetch_services_key_sets(discovery).map(|sets| sets.player_certificate)
 }
 
+/// A custom Yggdrasil server's keys (Drasl, Ely.by, any authlib-injector server): its API root's
+/// metadata names one `signaturePublickey` (PEM), which signs the profile properties and, with
+/// `feature.enable_profile_key`, the players' chat keys, as Mojang's two key sets do. A server
+/// that names none gives empty sets, so nothing is validated against Mojang's keys by mistake.
+pub fn fetch_custom_key_sets(api_root: &str) -> Result<ServicesKeySets, &'static str> {
+    const FAILED: &str = "Failed to request the authentication server's public key";
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
+        .build();
+    let answer = agent
+        .get(api_root)
+        .call()
+        .ok()
+        .and_then(|r| r.into_string().ok())
+        .ok_or(FAILED)?;
+    custom_key_sets(&answer)
+}
+
+/// [`fetch_custom_key_sets`]' answer: the metadata document with its `signaturePublickey`.
+pub fn custom_key_sets(answer: &str) -> Result<ServicesKeySets, &'static str> {
+    use base64::Engine;
+    const MALFORMED: &str = "Received a malformed authentication server public key";
+    let doc = json::parse(answer, true).map_err(|_| MALFORMED)?;
+    let Some(pem) = doc.get("signaturePublickey").and_then(Json::as_string) else {
+        return Ok(ServicesKeySets::default());
+    };
+    let body: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .map_err(|_| MALFORMED)?;
+    let key = RsaPublicKey::from_der(&der).map_err(|_| MALFORMED)?;
+    Ok(ServicesKeySets {
+        profile_property: vec![key.clone()],
+        player_certificate: vec![key],
+    })
+}
+
 /// The key set answer: `{"profilePropertyKeys": [...], "playerCertificateKeys":
 /// [...]}`, each `{"publicKey": base64 X.509}`. One bad key makes the whole
 /// answer malformed (parseList throws).
@@ -238,6 +280,17 @@ pub fn found(answer: &str, name: &str) -> Option<NameAndId> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_custom_server_without_a_key_has_none_and_a_broken_key_is_malformed() {
+        assert_eq!(
+            custom_key_sets("{\"meta\":{}}").unwrap(),
+            ServicesKeySets::default()
+        );
+        assert!(custom_key_sets("not json").is_err());
+        let broken = "{\"signaturePublickey\":\"-----BEGIN PUBLIC KEY-----\\nAAAA\\n-----END PUBLIC KEY-----\"}";
+        assert!(custom_key_sets(broken).is_err());
+    }
+
     use super::*;
 
     #[test]

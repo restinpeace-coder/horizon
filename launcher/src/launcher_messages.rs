@@ -126,6 +126,7 @@ impl Launcher {
                 Msg::Reused(_) => self.refresh_installed(),
                 Msg::Keychain(said) => self.keychain = said,
                 Msg::Owner(owns) => self.owner = Some(owns),
+                Msg::AccountServers(servers) => self.account_servers = servers,
                 Msg::AccountHead(uuid, url, face, failed) => {
                     self.profile_heads.loaded(&uuid, &url, face, failed)
                 }
@@ -139,6 +140,16 @@ impl Launcher {
                 }
                 Msg::AccountRefreshed(uuid, generation, status) => {
                     self.apply_account_status(uuid, generation, status, true);
+                }
+                Msg::ServerSignIn(result) => {
+                    let signed_in = result.is_ok();
+                    self.server_sign_in.finished(result);
+                    if signed_in {
+                        self.accounts = Accounts::load();
+                        self.owner = Some(true);
+                        self.load_profile_heads();
+                        self.load_auth_statuses(false);
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 Msg::AccountStorage(uuid, generation, message, status) => {

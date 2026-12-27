@@ -338,7 +338,12 @@ impl Game<'_> {
             .name("Services keys".into())
             .spawn(move || {
                 use horizon_server_files::profiles;
-                let keys = profiles::fetch_services_key_sets(&profiles::discovery_url());
+                // A custom Yggdrasil server's account is checked against that server's own key,
+                // not Mojang's: it signed the chat keys.
+                let keys = match horizon_client::auth::current().and_then(|s| s.api_root.clone()) {
+                    Some(root) => profiles::fetch_custom_key_sets(&root),
+                    None => profiles::fetch_services_key_sets(&profiles::discovery_url()),
+                };
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = match keys {
                     // Settled when either set landed, so profile-property
                     // keys can settle skins even with no certificate keys;

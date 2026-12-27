@@ -104,7 +104,10 @@ pub fn cached_skin(url: &str, cache: &Path) -> Option<Vec<u8>> {
     use sha1::{Digest, Sha1};
     // Addressed by the https spelling, so a skin kept from an http address (fetched over https,
     // or poisoned in the clear) is found under the one it was fetched with and no other.
-    let url = https_texture(url).unwrap_or_else(|| url.to_owned());
+    let url = https_texture(url).unwrap_or_else(|| {
+        url.strip_prefix("http://")
+            .map_or_else(|| url.to_owned(), |rest| format!("https://{rest}"))
+    });
     std::fs::read(cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())))).ok()
 }
 
@@ -116,8 +119,19 @@ pub fn profile_face(
     cache: &Path,
     resources: &Path,
 ) -> (Option<Vec<[u8; 4]>>, bool) {
+    profile_face_on(account, cache, resources, &[])
+}
+
+/// [`profile_face`] for an account on a custom Yggdrasil server, whose skin `hosts`
+/// (`account::skin_hosts`) are fetched from besides Mojang's texture host.
+pub fn profile_face_on(
+    account: &crate::account::Account,
+    cache: &Path,
+    resources: &Path,
+    hosts: &[String],
+) -> (Option<Vec<[u8; 4]>>, bool) {
     let failed = std::cell::Cell::new(false);
-    let face = profile_face_with(account, cache, resources, &|url| {
+    let face = profile_face_hosts(account, cache, resources, hosts, &|url| {
         use std::io::Read;
         failed.set(true);
         let response = crate::proxy::agent(
@@ -199,6 +213,45 @@ fn profile_face_with(
     resources: &Path,
     fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<Vec<[u8; 4]>> {
+    profile_face_hosts(account, cache, resources, &[], fetch)
+}
+
+/// A custom server's skin URL, when its host is one the server lists in `hosts` (authlib-injector's
+/// `skinDomains`: a name that starts with a dot matches subdomains too), spelled with https like
+/// [`https_texture`]: fetched as-is over http a network attacker could substitute the skin.
+fn custom_texture(url: &str, hosts: &[String]) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    // A user part could dress one host up as another.
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(h, port)| {
+            if port.bytes().all(|b| b.is_ascii_digit()) {
+                h
+            } else {
+                authority
+            }
+        })
+        .to_ascii_lowercase();
+    let listed = hosts.iter().any(|domain| {
+        let domain = domain.to_ascii_lowercase();
+        host == domain || (domain.starts_with('.') && host.ends_with(&domain))
+    });
+    listed.then(|| format!("https://{rest}"))
+}
+
+fn profile_face_hosts(
+    account: &crate::account::Account,
+    cache: &Path,
+    resources: &Path,
+    hosts: &[String],
+    fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<Vec<[u8; 4]>> {
     use sha1::{Digest, Sha1};
     // An account saved without its skin (signed in before skins were kept, or its profile
     // answered without one) asks Mojang's session server, which needs no token.
@@ -206,11 +259,17 @@ fn profile_face_with(
         .skin
         .as_ref()
         .map(|(url, _)| url.clone())
-        .or_else(|| session_skin(&account.uuid, cache, fetch));
+        // Mojang's session server knows no custom server's profile.
+        .or_else(|| {
+            hosts
+                .is_empty()
+                .then(|| session_skin(&account.uuid, cache, fetch))
+                .flatten()
+        });
     if let Some(url) = &url {
-        // Public Minecraft texture URLs only, fetched over https whatever scheme the session
-        // server answered with; never send credentials to a skin host.
-        if let Some(url) = https_texture(url) {
+        // Public Minecraft texture URLs, or a custom server's own skin hosts, fetched over https
+        // whatever scheme the server answered with; never send credentials to a skin host.
+        if let Some(url) = https_texture(url).or_else(|| custom_texture(url, hosts)) {
             let file = cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())));
             if let Some(face) = std::fs::read(&file)
                 .ok()
@@ -234,6 +293,23 @@ fn profile_face_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_custom_servers_skin_is_fetched_from_its_listed_hosts_over_https() {
+        let hosts = vec!["ely.by".to_owned(), ".ely.by".to_owned()];
+        assert_eq!(
+            custom_texture("http://ely.by/storage/skins/a.png", &hosts).as_deref(),
+            Some("https://ely.by/storage/skins/a.png")
+        );
+        assert!(custom_texture("https://cdn.ely.by/s.png", &hosts).is_some());
+        assert_eq!(custom_texture("https://evil-ely.by/s.png", &hosts), None);
+        assert_eq!(
+            custom_texture("https://ely.by@evil.example/s.png", &hosts),
+            None
+        );
+        assert_eq!(custom_texture("ftp://ely.by/s.png", &hosts), None);
+        assert_eq!(custom_texture("https://ely.by/s.png", &[]), None);
+    }
 
     #[test]
     fn default_skins_follow_the_uuid_hash() {

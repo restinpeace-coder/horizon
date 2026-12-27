@@ -75,6 +75,10 @@ pub enum Msg {
     AccountProgress(String, u64, crate::account::session::Phase),
     AccountHead(String, Option<String>, Option<Vec<[u8; 4]>>, bool),
     AccountRemoved(String, u64, Result<bool, String>),
+    /// A sign-in on a custom Yggdrasil server ended: "name on server", or what went wrong.
+    ServerSignIn(Result<String, String>),
+    /// Which accounts belong to a custom Yggdrasil server: uuid → the server's name.
+    AccountServers(std::collections::HashMap<String, String>),
     /// The storage action's notice and a fresh status for the same sign-in.
     #[cfg(target_os = "linux")]
     AccountStorage(String, u64, String, crate::account::session::Status),

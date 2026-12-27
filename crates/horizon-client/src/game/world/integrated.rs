@@ -1453,7 +1453,14 @@ impl Game<'_> {
         let secure_chat = online.is_some().then(|| {
             Arc::new(horizon_client::lan::SecureChat::new(false, || {
                 use horizon_server_files::profiles;
-                profiles::fetch_profile_key_keys(&profiles::discovery_url()).unwrap_or_else(|e| {
+                // A custom Yggdrasil server's account: that server's key signed the chat keys.
+                let keys = match horizon_client::auth::current().and_then(|s| s.api_root.clone()) {
+                    Some(root) => {
+                        profiles::fetch_custom_key_sets(&root).map(|sets| sets.player_certificate)
+                    }
+                    None => profiles::fetch_profile_key_keys(&profiles::discovery_url()),
+                };
+                keys.unwrap_or_else(|e| {
                     log::error!("{e}");
                     Vec::new()
                 })

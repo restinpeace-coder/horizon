@@ -536,14 +536,23 @@ pub(super) fn join_server_with(
         "selectedProfile": account.uuid,
         "serverId": server_id,
     });
-    let url = format!("{session}/session/minecraft/join");
-    match send(
-        request_to("POST", &url),
-        Some(Body::Json(body)),
-        "Mojang's session server",
-    )? {
+    // A custom server's account joins on that server's session server, never Mojang's: its token
+    // is no Mojang token.
+    let (url, service) = match &secrets.provider {
+        Some(p) => (
+            format!("{}/sessionserver/session/minecraft/join", p.api_root),
+            "the authentication server's session server",
+        ),
+        None => (
+            format!("{session}/session/minecraft/join"),
+            "Mojang's session server",
+        ),
+    };
+    match send(request_to("POST", &url), Some(Body::Json(body)), service)? {
         (200..=299, _) => Ok(()),
-        (403, _) => Err("Mojang could not confirm your account. Sign in again and retry.".into()),
-        _ => Err("Mojang's session server is not answering. Try again later.".into()),
+        (403, _) => {
+            Err("The server could not confirm your account. Sign in again and retry.".into())
+        }
+        _ => Err("The session server is not answering. Try again later.".into()),
     }
 }
