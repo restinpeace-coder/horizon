@@ -79,6 +79,8 @@ pub enum Msg {
     AccountRemoved(String, u64, Result<bool, String>),
     /// A sign-in on a custom Yggdrasil server ended: "name on server", or what went wrong.
     ServerSignIn(Result<String, String>),
+    /// Which accounts belong to a custom Yggdrasil server: uuid → the server's name.
+    AccountServers(std::collections::HashMap<String, String>),
     JarConsent {
         jars: Vec<horizon_platform::mod_package::manifest::JarRef>,
         reply: std::sync::mpsc::Sender<bool>,

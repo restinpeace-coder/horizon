@@ -22,6 +22,11 @@ pub struct Provider {
     /// The server's display name from its metadata (`meta.serverName`), for the launcher's card.
     #[serde(default)]
     pub name: String,
+    /// The hosts the server's skins may come from (its metadata's `skinDomains`; a name that
+    /// starts with a dot matches subdomains too): the heads the launcher draws are fetched from
+    /// these hosts only.
+    #[serde(default)]
+    pub skin_domains: Vec<String>,
 }
 
 /// What the player typed for the server, once looked up.
@@ -29,6 +34,7 @@ pub struct Provider {
 pub struct Server {
     pub api_root: String,
     pub name: String,
+    pub skin_domains: Vec<String>,
 }
 
 /// Servers that have a well-known API root, so that `ely.by` is enough to type.
@@ -165,9 +171,17 @@ pub fn discover(input: &str) -> Result<Server, String> {
                     );
                 }
                 let name = display_name(&root, &meta);
+                let skin_domains = meta
+                    .get("skinDomains")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d.as_str().map(str::to_owned))
+                    .collect();
                 return Ok(Server {
                     api_root: root.trim_end_matches('/').to_owned(),
                     name,
+                    skin_domains,
                 });
             }
             Ok((root, _)) => {
@@ -291,6 +305,7 @@ pub fn sign_in(
             api_root: server.api_root.clone(),
             client_token,
             name: server.name.clone(),
+            skin_domains: server.skin_domains.clone(),
         }),
     };
     Ok((account, secrets))

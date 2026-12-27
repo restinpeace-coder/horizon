@@ -555,6 +555,9 @@ struct Launcher {
     /// Microsoft accounts (accounts.json), the sign-in under way and what it last showed.
     accounts: Accounts,
     auth_status: HashMap<String, account::session::Status>,
+    /// The accounts that belong to a custom Yggdrasil server, uuid → its name (loaded by a worker
+    /// with the heads, `load_profile_heads`): they are no Microsoft accounts.
+    account_servers: HashMap<String, String>,
     auth_progress: HashMap<String, account::session::Phase>,
     profile_heads: profile_heads::Heads,
     /// When page switches last checked every account's sign-in.

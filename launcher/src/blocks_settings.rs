@@ -948,11 +948,16 @@ impl Launcher {
                 a.name.clone(),
                 Some(
                     div()
-                        .child(tr(if plays {
-                            "Microsoft account · plays"
-                        } else {
-                            "Microsoft account"
-                        }))
+                        .child(match self.server_of(&a.uuid) {
+                            Some(server) if plays => format!("{server} · {}", tr("plays")),
+                            Some(server) => server.to_owned(),
+                            None => tr(if plays {
+                                "Microsoft account · plays"
+                            } else {
+                                "Microsoft account"
+                            })
+                            .to_owned(),
+                        })
                         .child(account_status_line(status, progress, &t))
                         .when(!busy, |row| {
                             row.when_some(status.filter(|s| s.message != s.label()), |row, s| {

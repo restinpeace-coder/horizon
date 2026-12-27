@@ -299,6 +299,7 @@ impl Launcher {
             toast_seen: None,
             accounts: Accounts::load(),
             auth_status: HashMap::new(),
+            account_servers: HashMap::new(),
             auth_progress: HashMap::new(),
             profile_heads: profile_heads::Heads::default(),
             auth_checked: None,

@@ -4664,6 +4664,7 @@ fn a_custom_server_account_hands_its_server_to_the_game() {
             api_root: "https://drasl.example.com/authlib-injector".into(),
             client_token: "client".into(),
             name: "Drasl".into(),
+            skin_domains: vec!["drasl.example.com".into()],
         }),
     };
     let text = serde_json::to_string(&secrets).unwrap();

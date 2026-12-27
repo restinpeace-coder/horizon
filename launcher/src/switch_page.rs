@@ -15,6 +15,7 @@ pub(super) struct AccountMenuRow {
 pub(super) fn account_menu_rows(
     accounts: &[account::Account],
     auth_status: &HashMap<String, account::session::Status>,
+    servers: &HashMap<String, String>,
 ) -> Vec<AccountMenuRow> {
     accounts
         .iter()
@@ -27,6 +28,8 @@ pub(super) fn account_menu_rows(
                 name: a.name.clone(),
                 subtitle: if needs_sign_in {
                     tr("Sign in again")
+                } else if servers.contains_key(&a.uuid) {
+                    tr("Another server")
                 } else {
                     tr("Microsoft")
                 },
@@ -48,6 +51,9 @@ impl Launcher {
     /// The chip's two lines: the name that plays, and how.
     pub(super) fn who_plays(&self) -> (String, &'static str) {
         match self.accounts.selected() {
+            Some(a) if self.account_servers.contains_key(&a.uuid) => {
+                (a.name.clone(), tr("Another server's account"))
+            }
             Some(a) => (a.name.clone(), tr("Microsoft account")),
             None => (String::new(), tr("Sign in with Microsoft")),
         }
@@ -65,7 +71,7 @@ impl Launcher {
 
     /// Everyone the player can play as (each account's UUID, name, subtitle, and sign-in flag).
     pub(super) fn players(&self) -> Vec<AccountMenuRow> {
-        account_menu_rows(&self.accounts.accounts, &self.auth_status)
+        account_menu_rows(&self.accounts.accounts, &self.auth_status, &self.account_servers)
     }
 
     /// The menu under the account chip, while open.
@@ -199,7 +205,7 @@ mod tests {
             ),
         ]);
 
-        let rows = account_menu_rows(&accounts, &auth_status);
+        let rows = account_menu_rows(&accounts, &auth_status, &HashMap::new());
         let t = theme::from_settings(&Settings::default(), gpui::WindowAppearance::Dark);
 
         assert_eq!(rows.len(), 3);

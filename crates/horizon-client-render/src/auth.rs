@@ -481,9 +481,17 @@ pub fn endpoint(doc: &serde_json::Value, service: &str, name: &str) -> Option<St
 /// to no actions, as vanilla does. Blocks: call it off the main thread.
 pub fn fetch_account_status(session: &AuthSession) -> crate::ban_notice::AccountStatus {
     use crate::ban_notice::{AccountStatus, parse_profile_actions, parse_properties};
-    // A custom server has no Minecraft services: no bans or restrictions to read.
+    // A custom server has no Minecraft services: no bans or restrictions to read, and nothing
+    // that switches friends off, so they are on (Mojang's answer turns them on the same way).
     if session.api_root.is_some() {
-        return AccountStatus::default();
+        return AccountStatus {
+            properties: crate::ban_notice::UserProperties {
+                friends_enabled: true,
+                accept_friend_invites: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
     }
     let Ok(doc) = discovery() else {
         return AccountStatus::default();
@@ -876,8 +884,14 @@ pub fn has_joined(
     server_hash: &str,
     ip: Option<std::net::IpAddr>,
 ) -> Result<Option<JoinedProfile>, JoinError> {
-    let doc = discovery()?;
-    let url = endpoint(&doc, "session", "verify").ok_or(JoinError::Unavailable)?;
+    // A host signed in on a custom Yggdrasil server verifies its guests on that server.
+    let url = match current().and_then(|s| s.api_root.clone()) {
+        Some(root) => format!("{root}/sessionserver/session/minecraft/hasJoined"),
+        None => {
+            let doc = discovery()?;
+            endpoint(&doc, "session", "verify").ok_or(JoinError::Unavailable)?
+        }
+    };
     let mut query = format!(
         "username={}&serverId={}",
         url_encode(name),

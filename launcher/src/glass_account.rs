@@ -54,12 +54,18 @@ impl Launcher {
             Some(a) => (
                 Some(a.uuid.clone()),
                 a.name.clone(),
-                (Tone::Live, tr("Microsoft account · online servers too")),
+                (
+                    Tone::Live,
+                    match self.server_of(&a.uuid) {
+                        Some(server) => format!("{server} · {}", tr("account on another server")),
+                        None => tr("Microsoft account · online servers too").to_string(),
+                    },
+                ),
             ),
             None => (
                 None,
                 tr("Sign in with Microsoft").to_string(),
-                (Tone::Off, tr(account::NEEDS_OWNER)),
+                (Tone::Off, tr(account::NEEDS_OWNER).to_string()),
             ),
         };
         let head = div()

@@ -995,6 +995,20 @@ impl Launcher {
         let resources = self.game_resources();
         self.profile_heads
             .request(&self.accounts.accounts, resources, &self.tx);
+        // Which accounts belong to a custom server (the keychain: a worker).
+        let accounts = self.accounts.accounts.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::AccountServers(account::server_names(
+                account::store(),
+                &accounts,
+            )));
+        });
+    }
+
+    /// The name of the custom server `uuid`'s account signed in on, none for a Microsoft account.
+    pub(crate) fn server_of(&self, uuid: &str) -> Option<&str> {
+        self.account_servers.get(uuid).map(String::as_str)
     }
 
     /// Reads accounts changed by another process (selection, name or skin) before an explicit

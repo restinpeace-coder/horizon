@@ -2740,6 +2740,42 @@ pub fn server_name(store: &dyn SecretStore, uuid: &str) -> Option<String> {
     secrets_in(store, uuid)?.provider.map(|p| p.name)
 }
 
+/// The custom server's name for each of `accounts` that has one (uuid → name). It reads the
+/// keychain: a worker's job.
+pub fn server_names(
+    store: &dyn SecretStore,
+    accounts: &[Account],
+) -> std::collections::HashMap<String, String> {
+    accounts
+        .iter()
+        .filter_map(|a| Some((a.uuid.clone(), server_name(store, &a.uuid)?)))
+        .collect()
+}
+
+/// The hosts a custom server's account's skin may come from: its API root's host and the
+/// server's `skinDomains`. Empty for a Microsoft account. It reads the keychain: a worker's job.
+pub fn skin_hosts(store: &dyn SecretStore, uuid: &str) -> Vec<String> {
+    let Some(provider) = secrets_in(store, uuid).and_then(|s| s.provider) else {
+        return Vec::new();
+    };
+    let mut hosts = provider.skin_domains;
+    if let Some(host) = provider
+        .api_root
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', ':']).next())
+        .filter(|h| !h.is_empty())
+    {
+        hosts.push(host.to_owned());
+        // Skins are often served from the server's parent domain (authserver.ely.by gives
+        // ely.by): an account signed in before `skinDomains` were kept still shows its head.
+        if let Some((_, parent)) = host.split_once('.').filter(|(_, p)| p.contains('.')) {
+            hosts.push(format!(".{parent}"));
+            hosts.push(parent.to_owned());
+        }
+    }
+    hosts
+}
+
 /// Signs in on a custom Yggdrasil server and keeps the account, selected, like a Microsoft
 /// sign-in does (`AccountCmd::SignIn`): its secrets in `store`, its name in `accounts`.
 pub fn add_server_account(
